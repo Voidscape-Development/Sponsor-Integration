@@ -60,16 +60,22 @@ if command -v ffmpeg >/dev/null; then
   fi
 fi
 
+# a 10 second stereo 1 kHz tone at -18 dBFS, for the loudness measurement
+if command -v ffmpeg >/dev/null &&
+  ffmpeg -loglevel error -f lavfi -i "sine=f=1000:d=10,pan=stereo|c0=c0|c1=c0" "${work}/tone.wav"; then
+  export RUNTIME_TEST_TONE="${work}/tone.wav"
+fi
+
 scenarios=("$@")
 if [[ ${#scenarios[@]} -eq 0 ]]; then
-  scenarios=(nogap gap show_none show_hide_none all_none edges_only wrap end controls hidden_restart retype hammer scene stinger ad_playlist missing_files)
+  scenarios=(nogap gap show_none show_hide_none all_none edges_only wrap end controls hidden_restart retype hammer scene stinger ad_playlist missing_files loudness)
 fi
 
 failed=()
 skipped=()
 
 for scenario in "${scenarios[@]}"; do
-  if [[ "${scenario}" == stinger && -z "${stinger}" ]]; then
+  if [[ ("${scenario}" == stinger && -z "${stinger}") || ("${scenario}" == loudness && -z "${RUNTIME_TEST_TONE:-}") ]]; then
     skipped+=("${scenario} (no ffmpeg)")
     continue
   fi

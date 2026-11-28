@@ -26,6 +26,15 @@ endif()
 # rather than linking it, so the plugin also loads where there is no frontend.
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS})
 
+# The Ad Playlist measures each file's loudness ahead of play with FFmpeg, the
+# same libraries OBS itself ships with (obs-deps on macOS and Windows).
+find_path(FFMPEG_INCLUDE_DIR libavformat/avformat.h REQUIRED)
+target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "${FFMPEG_INCLUDE_DIR}")
+foreach(_lib IN ITEMS avformat avcodec swresample avutil)
+  find_library(FFMPEG_${_lib}_LIBRARY ${_lib} REQUIRED)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE "${FFMPEG_${_lib}_LIBRARY}")
+endforeach()
+
 if(ENABLE_QT)
   find_package(Qt6 COMPONENTS Widgets Core)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Widgets)
@@ -68,7 +77,7 @@ if(ENABLE_RUNTIME_TESTS)
   find_package(Threads REQUIRED)
 
   add_executable(runtime-test tests/runtime-test.c)
-  target_link_libraries(runtime-test PRIVATE OBS::libobs X11::X11 Threads::Threads)
+  target_link_libraries(runtime-test PRIVATE OBS::libobs X11::X11 Threads::Threads m)
   # the test stands in for the OBS frontend; the plugin finds it with dlsym
   set_target_properties(runtime-test PROPERTIES ENABLE_EXPORTS ON C_VISIBILITY_PRESET default)
 endif()

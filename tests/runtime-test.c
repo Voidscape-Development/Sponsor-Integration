@@ -44,6 +44,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <X11/Xlib.h>
 #include <pthread.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1307,6 +1308,67 @@ static void scenario_ad_playlist(void)
 	obs_source_release(src);
 }
 
+/* What the playlist saved of a file's loudness, or -200 when nothing yet. */
+static double saved_lufs(obs_source_t *src)
+{
+	obs_data_t *saved = obs_save_source(src);
+	obs_data_t *settings = obs_data_get_obj(saved, "settings");
+	obs_data_array_t *array = obs_data_get_array(settings, "loudness_measurements");
+	obs_data_t *item = obs_data_array_count(array) == 1 ? obs_data_array_item(array, 0) : NULL;
+	double lufs = item ? obs_data_get_double(item, "lufs") : -200.0;
+
+	obs_data_release(item);
+	obs_data_array_release(array);
+	obs_data_release(settings);
+	obs_data_release(saved);
+	return lufs;
+}
+
+/* A file is measured whole as soon as it is added, without being played, and
+ * the measurement comes back with the source's saved settings. */
+static void scenario_loudness(void)
+{
+	const char *tone = getenv("RUNTIME_TEST_TONE");
+	obs_data_t *s = obs_data_create();
+	obs_data_array_t *files = obs_data_array_create();
+	obs_data_t *file = obs_data_create();
+	obs_data_t *saved;
+	obs_source_t *src;
+	obs_source_t *again;
+	double lufs = -200.0;
+
+	if (!tone) {
+		check(false, "no test tone was given");
+		return;
+	}
+
+	obs_data_set_string(file, "value", tone);
+	obs_data_array_push_back(files, file);
+	obs_data_set_array(s, "files", files);
+	obs_data_release(file);
+	obs_data_array_release(files);
+
+	src = obs_source_create("sponsor_ad_playlist", "loudness", s, NULL);
+	obs_data_release(s);
+
+	for (int i = 0; i < 100 && lufs < -100.0; i++) {
+		os_sleep_ms(50);
+		lufs = saved_lufs(src);
+	}
+
+	/* a stereo 1 kHz sine at -18 dBFS; ffmpeg's ebur128 reads -18.1 */
+	check(fabs(lufs + 18.1) < 0.5, "measured ahead of play at -18.1 LUFS (%.2f)", lufs);
+
+	saved = obs_save_source(src);
+	obs_source_release(src);
+	again = obs_load_source(saved);
+	obs_data_release(saved);
+
+	lufs = saved_lufs(again);
+	check(fabs(lufs + 18.1) < 0.5, "the measurement survives a save and load (%.2f)", lufs);
+	obs_source_release(again);
+}
+
 /* The missing files dialog relinks a file in both sources (this used to read
  * the source as the playlist's own data and crash). */
 static void check_missing_files(const char *id)
@@ -1381,6 +1443,7 @@ static const struct scenario scenarios[] = {
 	{"stinger", scenario_stinger},
 	{"ad_playlist", scenario_ad_playlist},
 	{"missing_files", scenario_missing_files},
+	{"loudness", scenario_loudness},
 };
 
 #define NUM_SCENARIOS (sizeof(scenarios) / sizeof(scenarios[0]))
