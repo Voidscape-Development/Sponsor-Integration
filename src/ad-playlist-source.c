@@ -23,8 +23,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <util/dstr.h>
 #include <util/util_uint64.h>
 
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libswresample/swresample.h>
+
 #include <math.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 
 #include "ad-playlist-source.h"
 #include "playlist-common.h"
@@ -49,6 +54,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #define S_NORMALIZE                    "normalize_loudness"
 #define S_NORM_TARGET                  "normalize_target"
 #define S_NORM_MAX_BOOST               "normalize_max_boost"
+#define S_LOUDNESS                     "loudness_measurements"
 
 #define S_TRANSITION                   "transition"
 #define S_TR_DURATION                  "transition_duration"
@@ -218,11 +224,16 @@ struct ap_loudness {
 	uint64_t blocks;
 };
 
-/* What is remembered of a file between plays. */
+/* What is remembered of a file between plays, and across sessions once it has
+ * been measured in full: the size and modification time it had then, so a file
+ * that has been replaced is measured again. 'size' is -1 for one that has only
+ * been heard playing. */
 struct ap_loudness_record {
 	char *path;
 	double sum;
 	uint64_t blocks;
+	int64_t size;
+	int64_t mtime;
 };
 
 /* One source the mixer is taking audio from. */
@@ -294,8 +305,16 @@ struct ap_audio {
 	double target_lufs;
 	double max_boost_db;
 
-	/* how loud every file played so far measured */
+	/* how loud every file in the playlist measured */
 	record_array_t records;
+
+	/* Files waiting to be measured ahead of play, in the order they play,
+	 * and the thread that measures them. */
+	si_path_array_t scan_queue;
+	os_sem_t *scan_sem;
+	pthread_t scan_thread;
+	bool scan_thread_active;
+	volatile bool scan_quit;
 };
 
 typedef DARRAY(struct ad_item) ad_item_array_t;
@@ -376,6 +395,8 @@ struct ad_playlist {
 	/* paths handed to the missing files dialog */
 	si_missing_array_t missing_paths;
 };
+
+static void ap_scan_plan(struct ad_playlist *ap);
 
 /* ------------------------------------------------------------------------- */
 /* helpers                                                                    */
@@ -966,6 +987,9 @@ static void ap_update(void *data, obs_data_t *settings)
 
 	pthread_mutex_unlock(&ap->mutex);
 
+	if (reload_items)
+		ap_scan_plan(ap);
+
 	if (old_tr) {
 		connect_transition(ap, old_tr, false);
 		obs_source_remove_active_child(ap->source, old_tr);
@@ -1309,11 +1333,11 @@ static void ap_meter_block(struct ap_loudness *m)
 }
 
 /* Runs a packet of a file's own audio, before anything is done to its level,
- * through the meter. Expects the mixer's lock to be held. */
-static void ap_meter_feed(struct ap_audio *a, struct ap_loudness *m, const struct audio_data *audio, size_t channels)
+ * through the meter. */
+static void ap_meter_feed(const struct ap_kfilter *kf, size_t sample_rate, struct ap_loudness *m,
+			  const struct audio_data *audio, size_t channels)
 {
-	const struct ap_kfilter *kf = &a->kfilter;
-	size_t sub_len = a->sample_rate / 10;
+	size_t sub_len = sample_rate / 10;
 	/* the LFE channel of 5.1 and 7.1 is left out of the measurement */
 	size_t lfe = channels >= 6 ? 3 : MAX_AUDIO_CHANNELS;
 
@@ -1387,8 +1411,11 @@ static struct ap_loudness_record *ap_record_find(struct ap_audio *a, const char 
 	return NULL;
 }
 
-/* Remembers how loud a file measured. Expects the mixer's lock to be held. */
-static void ap_record_save(struct ap_audio *a, const char *path, const struct ap_loudness *m)
+/* Remembers how loud a file measured. 'st' is the file as a measurement of the
+ * whole of it found it, which always wins; without it, what was heard playing
+ * only replaces a measurement that covered less. Expects the mixer's lock to be
+ * held. */
+static void ap_record_save(struct ap_audio *a, const char *path, const struct ap_loudness *m, const struct stat *st)
 {
 	struct ap_loudness_record *rec;
 
@@ -1402,10 +1429,18 @@ static void ap_record_save(struct ap_audio *a, const char *path, const struct ap
 
 		rec = da_push_back_new(a->records);
 		rec->path = bstrdup(path);
+		rec->size = -1;
+	} else if (!st && rec->blocks > m->blocks) {
+		return;
 	}
 
 	rec->sum = m->sum;
 	rec->blocks = m->blocks;
+
+	if (st) {
+		rec->size = (int64_t)st->st_size;
+		rec->mtime = (int64_t)st->st_mtime;
+	}
 }
 
 /* Sets a deck up for a file that is just being picked up, starting from what
@@ -1637,7 +1672,7 @@ static void ap_mix_submit(struct ad_playlist *ap, obs_source_t *source, const st
 	a->speakers = info->speakers;
 
 	if (!deck->from_transition)
-		ap_meter_feed(a, &deck->meter, audio, channels);
+		ap_meter_feed(&a->kfilter, a->sample_rate, &deck->meter, audio, channels);
 
 	{
 		/* put the packet on the clock the mixer works in */
@@ -1921,7 +1956,7 @@ struct ap_audio_report {
 /* Takes a deck off its source. Expects the mixer's lock to be held. */
 static void ap_deck_retire(struct ap_audio *a, struct ap_deck *deck, struct ap_audio_report *report)
 {
-	ap_record_save(a, deck->path, &deck->meter);
+	ap_record_save(a, deck->path, &deck->meter, NULL);
 
 	report->path = deck->path;
 	report->measured = deck->path && deck->meter.blocks >= LN_MIN_BLOCKS;
@@ -2123,6 +2158,299 @@ static void ap_audio_free(struct ad_playlist *ap)
 	}
 }
 
+/* ---- measuring ahead of play ----
+ *
+ * A file that is only measured while it plays goes out at its own level until
+ * enough of it has been heard, which for a file mastered hot is loud. So every
+ * file is also decoded, audio only and as fast as it will go, on a thread of
+ * the playlist's own as soon as it is added, and measured whole in the format
+ * OBS mixes in. By the time it comes up it starts at its level. The result is
+ * kept in the source's settings, so it is done once per file, not per session. */
+
+struct ap_scan {
+	AVCodecContext *cc;
+	SwrContext *swr;
+	AVFrame *frame;
+	float *buf[MAX_AUDIO_CHANNELS];
+	int capacity;
+	size_t channels;
+	size_t sample_rate;
+	struct ap_kfilter kf;
+	struct ap_loudness meter;
+};
+
+/* Converts a decoded frame (NULL drains the resampler) and meters it. */
+static void ap_scan_resample(struct ap_scan *s, const AVFrame *frame)
+{
+	struct audio_data audio = {0};
+	int in = frame ? frame->nb_samples : 0;
+	int out = swr_get_out_samples(s->swr, in);
+
+	if (out <= 0)
+		return;
+
+	if (out > s->capacity) {
+		for (size_t ch = 0; ch < s->channels; ch++)
+			s->buf[ch] = brealloc(s->buf[ch], (size_t)out * sizeof(float));
+		s->capacity = out;
+	}
+
+	out = swr_convert(s->swr, (uint8_t **)s->buf, out, frame ? (const uint8_t **)frame->extended_data : NULL, in);
+	if (out <= 0)
+		return;
+
+	for (size_t ch = 0; ch < s->channels; ch++)
+		audio.data[ch] = (uint8_t *)s->buf[ch];
+	audio.frames = (uint32_t)out;
+
+	ap_meter_feed(&s->kf, s->sample_rate, &s->meter, &audio, s->channels);
+}
+
+/* Decodes a packet (NULL drains the decoder) and meters what comes out. */
+static void ap_scan_decode(struct ap_scan *s, const AVPacket *pkt)
+{
+	if (avcodec_send_packet(s->cc, pkt) < 0 && pkt)
+		return;
+
+	while (avcodec_receive_frame(s->cc, s->frame) >= 0) {
+		ap_scan_resample(s, s->frame);
+		av_frame_unref(s->frame);
+	}
+}
+
+/* Measures the whole of a file's audio. False for a file that has none, cannot
+ * be read, or was given up on. */
+static bool ap_scan_file(struct ap_scan *s, const char *path, volatile bool *quit)
+{
+	AVFormatContext *fc = NULL;
+	AVPacket *pkt = av_packet_alloc();
+	const AVCodec *codec = NULL;
+	AVChannelLayout in_layout = {0};
+	AVChannelLayout out_layout = {0};
+	int stream = -1;
+	bool done = false;
+
+	s->frame = av_frame_alloc();
+	av_channel_layout_default(&out_layout, (int)s->channels);
+	ap_kfilter_init(&s->kf, s->sample_rate);
+
+	if (pkt && s->frame && avformat_open_input(&fc, path, NULL, NULL) >= 0 &&
+	    avformat_find_stream_info(fc, NULL) >= 0)
+		stream = av_find_best_stream(fc, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
+	if (stream >= 0)
+		s->cc = avcodec_alloc_context3(codec);
+
+	if (s->cc && avcodec_parameters_to_context(s->cc, fc->streams[stream]->codecpar) >= 0 &&
+	    avcodec_open2(s->cc, codec, NULL) >= 0) {
+		if (s->cc->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC)
+			av_channel_layout_default(&in_layout, s->cc->ch_layout.nb_channels);
+		else
+			av_channel_layout_copy(&in_layout, &s->cc->ch_layout);
+
+		swr_alloc_set_opts2(&s->swr, &out_layout, AV_SAMPLE_FMT_FLTP, (int)s->sample_rate, &in_layout,
+				    s->cc->sample_fmt, s->cc->sample_rate, 0, NULL);
+	}
+
+	if (s->swr && swr_init(s->swr) >= 0) {
+		while (!os_atomic_load_bool(quit) && av_read_frame(fc, pkt) >= 0) {
+			if (pkt->stream_index == stream)
+				ap_scan_decode(s, pkt);
+			av_packet_unref(pkt);
+		}
+
+		ap_scan_decode(s, NULL);
+		ap_scan_resample(s, NULL);
+		done = !os_atomic_load_bool(quit) && s->meter.blocks;
+	}
+
+	for (size_t ch = 0; ch < s->channels; ch++)
+		bfree(s->buf[ch]);
+	swr_free(&s->swr);
+	avcodec_free_context(&s->cc);
+	avformat_close_input(&fc);
+	av_packet_free(&pkt);
+	av_frame_free(&s->frame);
+	av_channel_layout_uninit(&in_layout);
+	av_channel_layout_uninit(&out_layout);
+
+	return done;
+}
+
+/* Measures a file unless what is remembered of it is still good, and hands the
+ * result to a deck that is already playing it. */
+static void ap_scan(struct ad_playlist *ap, const char *path)
+{
+	struct ap_audio *a = &ap->audio;
+	audio_t *obs_audio = obs_get_audio();
+	struct ap_loudness_record *rec;
+	struct ap_scan s = {0};
+	struct stat st;
+	bool fresh;
+
+	if (os_stat(path, &st) != 0)
+		return;
+
+	pthread_mutex_lock(&a->mutex);
+	rec = ap_record_find(a, path);
+	fresh = rec && rec->size == (int64_t)st.st_size && rec->mtime == (int64_t)st.st_mtime;
+	pthread_mutex_unlock(&a->mutex);
+
+	if (fresh)
+		return;
+
+	s.channels = obs_audio ? audio_output_get_channels(obs_audio) : 2;
+	s.sample_rate = obs_audio ? audio_output_get_sample_rate(obs_audio) : 48000;
+
+	if (!s.channels || s.channels > MAX_AUDIO_CHANNELS || !ap_scan_file(&s, path, &a->scan_quit))
+		return;
+
+	pthread_mutex_lock(&a->mutex);
+	ap_record_save(a, path, &s.meter, &st);
+
+	for (size_t i = 0; i < AP_NUM_DECKS; i++) {
+		struct ap_deck *deck = &a->deck[i];
+
+		if (deck->path && strcmp(deck->path, path) == 0 && deck->meter.blocks < s.meter.blocks) {
+			deck->meter.sum = s.meter.sum;
+			deck->meter.blocks = s.meter.blocks;
+		}
+	}
+	pthread_mutex_unlock(&a->mutex);
+
+	info("audio: '%s' measured ahead of play at %.1f LUFS", path, ap_meter_integrated(&s.meter));
+}
+
+static void *ap_scan_thread(void *data)
+{
+	struct ad_playlist *ap = data;
+	struct ap_audio *a = &ap->audio;
+
+	os_set_thread_name("ad playlist loudness");
+
+	while (os_sem_wait(a->scan_sem) == 0 && !os_atomic_load_bool(&a->scan_quit)) {
+		char *path = NULL;
+
+		pthread_mutex_lock(&a->mutex);
+		if (a->scan_queue.num) {
+			path = a->scan_queue.array[0];
+			da_erase(a->scan_queue, 0);
+		}
+		pthread_mutex_unlock(&a->mutex);
+
+		if (path)
+			ap_scan(ap, path);
+		bfree(path);
+	}
+
+	return NULL;
+}
+
+static bool ap_path_listed(const si_path_array_t *paths, const char *path)
+{
+	for (size_t i = 0; i < paths->num; i++) {
+		if (strcmp(paths->array[i], path) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+/* Hands the scanner the playlist's files in the order they play, and forgets
+ * what is remembered of files that have left the playlist. */
+static void ap_scan_plan(struct ad_playlist *ap)
+{
+	struct ap_audio *a = &ap->audio;
+	si_path_array_t paths;
+
+	da_init(paths);
+
+	pthread_mutex_lock(&ap->mutex);
+	for (size_t i = 0; i < ap->order.num; i++) {
+		struct ad_item *item = &ap->items.array[ap->order.array[i]];
+		char *path;
+
+		if (!item->is_video || ap_path_listed(&paths, item->path))
+			continue;
+
+		path = bstrdup(item->path);
+		da_push_back(paths, &path);
+	}
+	pthread_mutex_unlock(&ap->mutex);
+
+	pthread_mutex_lock(&a->mutex);
+	for (size_t i = a->records.num; i > 0; i--) {
+		if (!ap_path_listed(&paths, a->records.array[i - 1].path)) {
+			bfree(a->records.array[i - 1].path);
+			da_erase(a->records, i - 1);
+		}
+	}
+
+	si_paths_free(&a->scan_queue);
+	a->scan_queue = paths;
+	pthread_mutex_unlock(&a->mutex);
+
+	for (size_t i = 0; i < paths.num; i++)
+		os_sem_post(a->scan_sem);
+}
+
+/* Reads back the measurements saved with the source. */
+static void ap_records_load(struct ap_audio *a, obs_data_t *settings)
+{
+	obs_data_array_t *array = obs_data_get_array(settings, S_LOUDNESS);
+	size_t count = obs_data_array_count(array);
+
+	for (size_t i = 0; i < count && a->records.num < LN_MAX_RECORDS; i++) {
+		obs_data_t *item = obs_data_array_item(array, i);
+		const char *path = obs_data_get_string(item, "path");
+		long long blocks = obs_data_get_int(item, "blocks");
+
+		if (*path && blocks > 0 && !ap_record_find(a, path)) {
+			struct ap_loudness_record *rec = da_push_back_new(a->records);
+
+			rec->path = bstrdup(path);
+			rec->blocks = (uint64_t)blocks;
+			rec->sum = pow(10.0, (obs_data_get_double(item, "lufs") + 0.691) / 10.0) * (double)blocks;
+			rec->size = obs_data_get_int(item, "size");
+			rec->mtime = obs_data_get_int(item, "mtime");
+		}
+
+		obs_data_release(item);
+	}
+
+	obs_data_array_release(array);
+}
+
+/* Keeps the measurements of whole files with the source, so they survive a
+ * restart of OBS. */
+static void ap_save(void *data, obs_data_t *settings)
+{
+	struct ad_playlist *ap = data;
+	struct ap_audio *a = &ap->audio;
+	obs_data_array_t *array = obs_data_array_create();
+
+	pthread_mutex_lock(&a->mutex);
+	for (size_t i = 0; i < a->records.num; i++) {
+		const struct ap_loudness_record *rec = &a->records.array[i];
+		obs_data_t *item;
+
+		if (rec->size < 0)
+			continue;
+
+		item = obs_data_create();
+		obs_data_set_string(item, "path", rec->path);
+		obs_data_set_double(item, "lufs", ap_loudness_of(rec->sum / (double)rec->blocks));
+		obs_data_set_int(item, "blocks", (long long)rec->blocks);
+		obs_data_set_int(item, "size", rec->size);
+		obs_data_set_int(item, "mtime", rec->mtime);
+		obs_data_array_push_back(array, item);
+		obs_data_release(item);
+	}
+	pthread_mutex_unlock(&a->mutex);
+
+	obs_data_set_array(settings, S_LOUDNESS, array);
+	obs_data_array_release(array);
+}
+
 /* ------------------------------------------------------------------------- */
 /* source callbacks                                                           */
 
@@ -2135,6 +2463,14 @@ static const char *ap_get_name(void *unused)
 static void ap_destroy(void *data)
 {
 	struct ad_playlist *ap = data;
+
+	if (ap->audio.scan_thread_active) {
+		os_atomic_set_bool(&ap->audio.scan_quit, true);
+		os_sem_post(ap->audio.scan_sem);
+		pthread_join(ap->audio.scan_thread, NULL);
+	}
+	os_sem_destroy(ap->audio.scan_sem);
+	si_paths_free(&ap->audio.scan_queue);
 
 	/* the items stop being tapped before anything lets go of them */
 	ap_audio_free(ap);
@@ -2175,6 +2511,7 @@ static void *ap_create(obs_data_t *settings, obs_source_t *source)
 	da_init(ap->items);
 	da_init(ap->order);
 	da_init(ap->audio.records);
+	da_init(ap->audio.scan_queue);
 	da_init(ap->configured_paths);
 	da_init(ap->missing_paths);
 
@@ -2191,6 +2528,13 @@ static void *ap_create(obs_data_t *settings, obs_source_t *source)
 		return NULL;
 	}
 
+	ap_records_load(&ap->audio, settings);
+
+	if (os_sem_init(&ap->audio.scan_sem, 0) == 0)
+		ap->audio.scan_thread_active = pthread_create(&ap->audio.scan_thread, NULL, ap_scan_thread, ap) == 0;
+	if (!ap->audio.scan_thread_active)
+		warn("could not start measuring files ahead of play");
+
 	si_media_hotkeys_register(
 		source,
 		&(struct si_hotkey_names){"AdPlaylist.PlayPause", "AdPlaylist.Restart", "AdPlaylist.Stop",
@@ -2206,7 +2550,6 @@ static void *ap_create(obs_data_t *settings, obs_source_t *source)
 
 	obs_source_update(source, NULL);
 
-	UNUSED_PARAMETER(settings);
 	return ap;
 }
 
@@ -2597,6 +2940,7 @@ struct obs_source_info ad_playlist_source_info = {
 	.create = ap_create,
 	.destroy = ap_destroy,
 	.update = ap_update,
+	.save = ap_save,
 	.show = ap_show,
 	.hide = ap_hide,
 	.video_render = ap_video_render,

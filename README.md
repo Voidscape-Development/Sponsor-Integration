@@ -56,10 +56,12 @@ its transition point and the incoming one back in (its own sound plays on top).
 | **Target loudness** | The level every item is brought toward, in LUFS. Default −18. |
 | **Maximum boost** | How far a quiet file may be turned up, in dB. Default 12. Loud files can always be turned down (up to 30 dB). Boosting is held back wherever it would push a file into clipping. |
 
-A file is measured while it plays and its level eases in over its first couple of seconds. The
-measurement is remembered for the rest of the session, so from its second time around a file starts
-at exactly the right level. Each file's measured loudness and the gain applied are written to the
-OBS log when it leaves the screen.
+Each file is measured in full as soon as it is added to the playlist: its audio is decoded in the
+background, well ahead of play, so even a file mastered hot starts at the right level the first time
+it airs. The measurement is saved with the source and only redone when the file itself changes
+(size or modification time). A file that comes up before its measurement finishes is metered live
+and corrected as soon as the measurement lands. Measurements, and each file's gain when it leaves
+the screen, are written to the OBS log.
 
 
 Choose between **Cut**, **Fade**, **Swipe**, **Slide**, **Fade to Color** and **Stinger**. The
@@ -211,7 +213,7 @@ This project uses the OBS plugin template build system.
 | Windows | Visual Studio 18 2026 |
 | macOS | Xcode 26.5 |
 | Windows, macOS | CMake 3.30.5 |
-| Ubuntu 26.04 | CMake 3.28.3, `ninja-build`, `pkg-config`, `build-essential` |
+| Ubuntu 26.04 | CMake 3.28.3, `ninja-build`, `pkg-config`, `build-essential`, `libavformat-dev` `libavcodec-dev` `libswresample-dev` `libavutil-dev` |
 
 ```sh
 cmake --preset ubuntu-x86_64   # or macos / windows-x64
